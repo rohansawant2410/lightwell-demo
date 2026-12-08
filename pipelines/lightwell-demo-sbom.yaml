@@ -1,0 +1,215 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lightwell-demo
+  labels:
+    app.kubernetes.io/part-of: lightwell-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: read-tpa-cli-client
+  namespace: trusted-profile-analyzer
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["tpa-realm-cli-clients"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lightwell-demo-read-tpa-cli
+  namespace: trusted-profile-analyzer
+subjects:
+  - kind: ServiceAccount
+    name: pipeline
+    namespace: lightwell-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: read-tpa-cli-client
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: lightwell-demo-sbom
+  namespace: lightwell-demo
+  labels:
+    app.kubernetes.io/part-of: lightwell-demo
+spec:
+  description: Scan the lightwell demo workspace with Syft and upload the CycloneDX SBOM to Trusted Profile Analyzer.
+  params:
+    - name: source-path
+      type: string
+      default: "."
+    - name: sbom-name
+      type: string
+      default: lightwell-demo
+    - name: rhtpa-url
+      type: string
+      default: https://server.trusted-profile-analyzer.svc
+      description: In-cluster Trusted Profile Analyzer API base URL.
+    - name: token-url
+      type: string
+      default: http://keycloak.sso.svc:8080/realms/tpa/protocol/openid-connect/token
+  results:
+    - name: sbom-path
+      type: string
+    - name: upload-status
+      type: string
+  workspaces:
+    - name: source
+      description: Cloned repository. The CycloneDX file is written here as sbom.cyclonedx.json.
+  steps:
+    - name: syft
+      image: ghcr.io/anchore/syft:v1.18.1
+      workingDir: $(workspaces.source.path)
+      args:
+        - packages
+        - dir:$(workspaces.source.path)/$(params.source-path)
+        - --source-name
+        - $(params.sbom-name)
+        - -o
+        - cyclonedx-json=$(workspaces.source.path)/sbom.cyclonedx.json
+    - name: upload
+      image: registry.redhat.io/openshift4/ose-cli:latest
+      env:
+        - name: RHTPA_URL
+          value: $(params.rhtpa-url)
+        - name: TOKEN_URL
+          value: $(params.token-url)
+        - name: SBOM_FILE
+          value: $(workspaces.source.path)/sbom.cyclonedx.json
+        - name: SBOM_NAME
+          value: $(params.sbom-name)
+      volumeMounts:
+        - name: service-ca
+          mountPath: /etc/pki/service-ca
+          readOnly: true
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [[ ! -f "${SBOM_FILE}" ]]; then
+          echo "SBOM file was not created"
+          echo -n "failed" > "$(results.upload-status.path)"
+          exit 1
+        fi
+        echo -n "${SBOM_FILE}" > "$(results.sbom-path.path)"
+        wc -c "${SBOM_FILE}"
+
+        CLIENT_SECRET="$(oc get secret tpa-realm-cli-clients -n trusted-profile-analyzer -o jsonpath='{.data.cli}' | base64 -d)"
+        if [[ -z "${CLIENT_SECRET}" ]]; then
+          echo "TPA cli client secret is empty"
+          echo -n "token-failed" > "$(results.upload-status.path)"
+          exit 1
+        fi
+        RESP="$(curl -sS -X POST "${TOKEN_URL}" \
+          -H 'Content-Type: application/x-www-form-urlencoded' \
+          --data-urlencode 'grant_type=client_credentials' \
+          --data-urlencode 'client_id=cli' \
+          --data-urlencode "client_secret=${CLIENT_SECRET}")"
+        unset CLIENT_SECRET
+        TOKEN="$(printf '%s' "${RESP}" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
+        if [[ -z "${TOKEN}" ]]; then
+          echo "Token request failed"
+          printf '%s\n' "${RESP}" | sed 's/"access_token":"[^"]*"/"access_token":"redacted"/'
+          echo -n "token-failed" > "$(results.upload-status.path)"
+          exit 1
+        fi
+        unset RESP
+
+        upload() {
+          local url="$1"
+          local content_type="$2"
+          local code
+          echo "POST ${url}"
+          code="$(curl -sS -o /tmp/upload-body -w '%{http_code}' \
+            --cacert /etc/pki/service-ca/service-ca.crt \
+            -X POST \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: ${content_type}" \
+            --data-binary @"${SBOM_FILE}" \
+            "${url}" || true)"
+          echo "HTTP ${code}"
+          if [[ -s /tmp/upload-body ]]; then
+            cat /tmp/upload-body
+            echo
+          fi
+          [[ "${code}" == "201" || "${code}" == "200" ]]
+        }
+
+        BASE="${RHTPA_URL%/}"
+        QUERY="format=cyclonedx&labels.application=${SBOM_NAME}&labels.source=tekton"
+        if upload "${BASE}/api/v3/sbom?${QUERY}" "application/octet-stream" \
+          || upload "${BASE}/api/v2/sbom?${QUERY}" "application/json"; then
+          echo -n "uploaded" > "$(results.upload-status.path)"
+          echo "SBOM uploaded to Trusted Profile Analyzer"
+          exit 0
+        fi
+        echo -n "upload-failed" > "$(results.upload-status.path)"
+        exit 1
+  volumes:
+    - name: service-ca
+      configMap:
+        name: openshift-service-ca.crt
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: lightwell-demo-sbom
+  namespace: lightwell-demo
+  labels:
+    app.kubernetes.io/part-of: lightwell-demo
+spec:
+  description: Clone the lightwell demo, scan it for a CycloneDX SBOM, and upload that SBOM to Trusted Profile Analyzer.
+  params:
+    - name: repo-url
+      type: string
+      default: https://github.com/rohansawant2410/lightwell-demo
+      description: Fork of https://github.com/shailendra14k/lightwell-demo used for this test.
+    - name: revision
+      type: string
+      default: main
+    - name: sbom-name
+      type: string
+      default: lightwell-demo
+    - name: rhtpa-url
+      type: string
+      default: https://server.trusted-profile-analyzer.svc
+  workspaces:
+    - name: source
+  tasks:
+    - name: clone
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-clone
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: URL
+          value: $(params.repo-url)
+        - name: REVISION
+          value: $(params.revision)
+        - name: DELETE_EXISTING
+          value: "true"
+      workspaces:
+        - name: output
+          workspace: source
+    - name: sbom
+      runAfter:
+        - clone
+      taskRef:
+        name: lightwell-demo-sbom
+      params:
+        - name: sbom-name
+          value: $(params.sbom-name)
+        - name: rhtpa-url
+          value: $(params.rhtpa-url)
+      workspaces:
+        - name: source
+          workspace: source
